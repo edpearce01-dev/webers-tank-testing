@@ -145,55 +145,10 @@ def _notify_pit_order_bg(order_no: str, source: str, cust: str, ph: str, total: 
 
 
 # --- HTML PAGE ROUTES (HIDDEN NOINDEX PAGES) ---
-@router.get("/bbq")
-@router.get("/bbq/{event_slug}")
-def serve_bbq_page(event_slug: str = ""):
-    return FileResponse(STATIC_DIR / "bbq.html", headers={**NO_CACHE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
-
-
 @router.get("/homestead")
 def serve_homestead_page():
     f = STATIC_DIR / "homestead.html"
-    return FileResponse(f if f.exists() else STATIC_DIR / "bbq.html", headers={**NO_CACHE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
-
-
-# --- PUBLIC BBQ & CLUB EVENT ENDPOINTS ---
-@router.get("/api/bbq/public/bootstrap")
-def bbq_public_bootstrap( request: Request, event: str = ""):
-    conn = get_bh_conn()
-    s = _bh_settings_map(conn)
-    menu = [dict(r) for r in conn.execute("SELECT * FROM bbq_menu_items WHERE available=1 ORDER BY sort_order ASC, id ASC;").fetchall()]
-    events = [dict(r) for r in conn.execute("SELECT id, slug, title, subtitle, event_date, cutoff_note, location, event_mode, pit_providing, active FROM bbq_events WHERE active=1 ORDER BY id DESC;").fetchall()]
-
-    sel_ev = None
-    slug_q = re.sub(r"[^a-z0-9-]", "", (event or "").strip().lower())
-    if slug_q:
-        row = conn.execute("SELECT id, slug, title, subtitle, event_date, cutoff_note, location, event_mode, pit_providing, active FROM bbq_events WHERE slug=?;", (slug_q,)).fetchone()
-        if row:
-            sel_ev = dict(row)
-    elif events:
-        sel_ev = events[0]
-
-    checklist = []
-    if sel_ev:
-        for cr in conn.execute("SELECT * FROM bbq_club_checklist WHERE event_id=? ORDER BY is_open_potluck ASC, id ASC;", (sel_ev["id"],)).fetchall():
-            d = dict(cr)
-            claims = json.loads(d.get("claims_json") or "[]")
-            d["claims"] = claims
-            d["qty_claimed"] = sum(int(c.get("qty") or 1) for c in claims)
-            checklist.append(d)
-    conn.close()
-
-    user = get_current_session_user(request)
-    return {
-        "settings": s,
-        "payment_methods": _payment_methods_public(s),
-        "menu": menu,
-        "events": events,
-        "selected_event": sel_ev,
-        "club_checklist": checklist,
-        "pit_boss_user": user,
-    }
+    return FileResponse(f, headers={**NO_CACHE_HEADERS, "X-Robots-Tag": "noindex, nofollow"})
 
 
 @router.post("/api/bbq/public/order")
@@ -257,90 +212,6 @@ def submit_bbq_or_homestead_order(payload: PublicOrderInput):
     summary_txt = "\n".join(f"- {x['qty']}x {x['name']} ({x['option']}) @ ${x['price']:.2f}" for x in clean_items) or payload.notes
     _notify_pit_order_bg(order_no, src, cname, ph, total, summary_txt)
     return {"ok": True, "order_no": order_no, "total_amount": round(total, 2)}
-
-
-@router.post("/api/bbq/public/club/{event_id}/claim")
-def claim_or_add_club_potluck(event_id: int, payload: ClubClaimInput):
-    gname = payload.guest_name.strip()[:50]
-    if len(gname) < 2:
-        raise HTTPException(400, "Enter your name so folks know who is bringing it!")
-    qty = max(1, min(20, int(payload.qty or 1)))
-    conn = get_bh_conn()
-    if payload.checklist_id:
-        row = conn.execute("SELECT * FROM bbq_club_checklist WHERE id=? AND event_id=?;", (payload.checklist_id, event_id)).fetchone()
-        if not row:
-            conn.close()
-            raise HTTPException(404, "Checklist item not found.")
-        claims = json.loads(row["claims_json"] or "[]")
-        claims.append({"name": gname, "phone": clean_phone(payload.guest_phone), "qty": qty, "note": payload.note.strip()[:80]})
-        conn.execute("UPDATE bbq_club_checklist SET claims_json=? WHERE id=?;", (json.dumps(claims), row["id"]))
-    else:
-        dish = payload.custom_dish.strip()[:80]
-        if len(dish) < 2:
-            conn.close()
-            raise HTTPException(400, "Enter the dish, dessert, or drinks you're bringing.")
-        claims = [{"name": gname, "phone": clean_phone(payload.guest_phone), "qty": 1, "note": payload.note.strip()[:80]}]
-        conn.execute(
-            "INSERT INTO bbq_club_checklist (event_id, category, item_name, qty_needed, claims_json, is_open_potluck) VALUES (?, ?, ?, 1, ?, 1);",
-            (event_id, payload.custom_category.strip()[:24] or "Side Dish", dish, json.dumps(claims)),
-        )
-    conn.commit()
-    conn.close()
-    return {"ok": True}
-
-
-@router.post("/api/bbq/public/club/{event_id}/host-add")
-def host_or_crew_add_needed_supply(event_id: int, payload: ClubChecklistAdd, request: Request):
-    user = get_current_session_user(request)
-    conn = get_bh_conn()
-    ev = conn.execute("SELECT * FROM bbq_events WHERE id=?;", (event_id,)).fetchone()
-    if not ev:
-        conn.close()
-        raise HTTPException(404, "Event not found.")
-    if not user and payload.host_pin.strip() != (ev["host_pin"] or "").strip():
-        conn.close()
-        raise HTTPException(403, "Incorrect Event Host Passcode.")
-    item_clean = payload.item_name.strip()[:80]
-    if len(item_clean) < 2:
-        conn.close()
-        raise HTTPException(400, "Enter supply or dish needed.")
-    conn.execute(
-        "INSERT INTO bbq_club_checklist (event_id, category, item_name, qty_needed, claims_json, is_open_potluck) VALUES (?, ?, ?, ?, '[]', 0);",
-        (event_id, payload.category.strip()[:24] or "Supplies", item_clean, max(1, int(payload.qty_needed or 1))),
-    )
-    conn.commit()
-    conn.close()
-    return {"ok": True}
-
-
-@router.get("/api/bbq/public/club-poster/{slug}.pdf")
-def download_club_potluck_poster(slug: str, request: Request):
-    conn = get_bh_conn()
-    s = _bh_settings_map(conn)
-    ev = conn.execute("SELECT * FROM bbq_events WHERE slug=?;", (slug,)).fetchone()
-    if not ev:
-        conn.close()
-        raise HTTPException(404, "Event not found.")
-    chk = [dict(r) for r in conn.execute("SELECT * FROM bbq_club_checklist WHERE event_id=? ORDER BY is_open_potluck ASC, id ASC;", (ev["id"],)).fetchall()]
-    conn.close()
-    base = str(request.base_url).rstrip("/")
-    pdf_b = build_club_potluck_poster_pdf(dict(ev), chk, s, f"{base}/bbq/{ev['slug']}#club")
-    return Response(content=pdf_b, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="Club_SignUp_Poster_{slug}.pdf"'})
-
-
-@router.get("/api/bbq/public/flyer/{slug}.pdf")
-def download_event_menu_flyer(slug: str, request: Request):
-    conn = get_bh_conn()
-    s = _bh_settings_map(conn)
-    ev = conn.execute("SELECT * FROM bbq_events WHERE slug=?;", (slug,)).fetchone()
-    if not ev:
-        conn.close()
-        raise HTTPException(404, "Event not found.")
-    menu = [dict(r) for r in conn.execute("SELECT * FROM bbq_menu_items WHERE available=1 ORDER BY sort_order ASC, id ASC;").fetchall()]
-    conn.close()
-    base = str(request.base_url).rstrip("/")
-    pdf_b = build_event_drop_flyer_pdf(dict(ev), menu, s, f"{base}/bbq/{ev['slug']}")
-    return Response(content=pdf_b, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="BBQ_Menu_Flyer_{slug}.pdf"'})
 
 
 # --- PUBLIC HOMESTEAD STAND ENDPOINT ---

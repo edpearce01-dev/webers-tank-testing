@@ -48,7 +48,7 @@ async def auth_gate_middleware(request: Request, call_next):
         "/api/public/dropoff", "/api/public/track", "/api/public/turnaround", "/api/public/theme",
         "/api/public/site-content", "/api/public/inquiry",
     }
-    if path in public_paths or path in ("/bbq", "/homestead") or path.startswith(("/static", "/bbq/", "/api/public/receipt/", "/api/bbq/public/", "/api/homestead/public/")):
+    if path in public_paths or path == "/homestead" or path.startswith(("/static", "/api/public/receipt/", "/api/bbq/public/", "/api/homestead/public/")):
         return await call_next(request)
 
     if path == "/api/tv" and is_tv_authorized(request):
